@@ -339,7 +339,14 @@ class AudioTranscribeAPIView(APIView):
             if data["diarization"]:
                 payload["turns"] = _extract_speaker_turns(interaction)
 
-            return Response(payload, status=status.HTTP_200_OK)
+            return Response(
+                {
+                    "success": True,
+                    "message": "Transcription successful",
+                    "data": payload
+                },
+                status=status.HTTP_200_OK
+            )
 
         except Exception as exc:
             return Response(
