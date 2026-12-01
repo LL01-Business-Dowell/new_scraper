@@ -18,13 +18,16 @@ router = APIRouter()
 CRUD_BASE_URL = os.getenv("CRUD_BASE_URL", "https://datacube.uxlivinglab.online/api/v2")
 CRUD_API_KEY = os.getenv("FEEDBACK_CRUD_API_KEY", "")
 MASTER_DATABASE_ID = "695ce92eff84eaf663c457c2"
-S3_UPLOAD_API = "https://medsignqr.uxlivinglab.org/api/v1/transcription/upload-to-s3"
-TRANSCRIPTION_API = "https://medsignqr.uxlivinglab.org/api/v1/transcription/transcribe"
+SPEECH_TRANSCRIPTION_API_URL = os.getenv(
+    "SPEECH_TRANSCRIPTION_API_URL",
+    "http://text-analysis:8004/text-analysis/transcribe/"
+)
 AUDIO_ANALYSIS_API_URL = "http://audio-analysis:8003/api/analyze-audio/"
 TEXT_ANALYSIS_METADATA_API_URL = os.getenv(
     "TEXT_ANALYSIS_METADATA_API_URL",
     "http://text-analysis:8004/text-analysis/feedback-metadata/"
 )
+
 
 def _resolve_collection_by_qr_id(qr_id: str, default_client: str = "") -> str:
     """
@@ -138,6 +141,7 @@ def _save_to_datacube(
     raw_emotion_distribution: dict = None,
     fused_metrics: dict = None,
     transcript: str = "",
+    transcript_turns: list = None,
     transcript_analysis: dict = None,
 ) -> str:
     if not CRUD_API_KEY or not MASTER_DATABASE_ID:
@@ -160,6 +164,7 @@ def _save_to_datacube(
             "description": description,
             "location": location or {},
             "transcript": transcript,
+            "transcript_turns": transcript_turns or [],
             "transcript_analysis": transcript_analysis or {},
             "audio_file": f"{file_id}.wav",
             "gridfs_file_id": gridfs_file_id,
@@ -206,6 +211,7 @@ def _update_datacube_transcription(
     transcript: str,
     transcript_analysis: dict,
     client_name: str = "",
+    transcript_turns: list = None,
     fused_metrics: dict = None,
     emotion_metrics: dict = None,
     raw_emotion_distribution: dict = None,
@@ -222,6 +228,7 @@ def _update_datacube_transcription(
 
         update_fields = {
             "transcript": transcript,
+            "transcript_turns": transcript_turns or [],
             "transcript_analysis": transcript_analysis,
         }
         if fused_metrics:
@@ -293,20 +300,42 @@ def _call_feedback_metadata_api(
 
 
 def _process_audio_pipeline_async(
-    doc_id: str,
     id_param: str,
     client_name: str,
+    batch_id: str,
+    product_name: str,
+    description: str,
     room: str,
+    rating: int,
+    user_location: dict,
     final_file_id: str,
+    webm_bytes: bytes,
     wav_bytes: bytes,
 ):
     """
-    Background worker that runs emotion analysis, S3 upload, transcription,
-    Gemini sentiment analysis, updates Datacube, and hits the metadata API.
+    Background worker that handles GridFS upload, initial Datacube save, emotion analysis,
+    transcription via text-analysis service, Gemini sentiment analysis, updates Datacube, and hits the metadata API.
     """
-    logger.info(f"[PRODUCT_FEEDBACK] Background task started for doc_id: {doc_id}")
+    logger.info(f"[PRODUCT_FEEDBACK] Background task started for file_id: {final_file_id}")
 
-    # 1. Audio Emotion Analysis
+    # 1. Upload Audio Binary directly to DataCube GridFS (Async Background)
+    gridfs_file_id = _upload_file_to_gridfs(wav_bytes, final_file_id)
+
+    # 2. Save Initial Record into DataCube (Async Background)
+    doc_id = _save_to_datacube(
+        id_param=id_param,
+        batch_id=batch_id,
+        product_name=product_name,
+        description=description,
+        room=room,
+        rating=rating,
+        client_name=client_name,
+        location=user_location,
+        file_id=final_file_id,
+        gridfs_file_id=gridfs_file_id,
+    )
+
+    # 3. Audio Emotion Analysis
     emotion_data = None
     raw_emotions = None
     try:
@@ -323,39 +352,45 @@ def _process_audio_pipeline_async(
     except Exception as e:
         logger.warning(f"[PRODUCT_FEEDBACK] Async Audio analysis error: {e}")
 
-    # 2. Upload Audio to S3
-    try:
-        upload_resp = http_requests.post(
-            S3_UPLOAD_API,
-            files={"file": (f"{final_file_id}.wav", wav_bytes, "audio/wav")},
-            data={"fileName": final_file_id},
-            timeout=60,
-        )
-        if not (upload_resp.status_code == 200 and upload_resp.json().get("success")):
-            logger.warning("[PRODUCT_FEEDBACK] Async S3 upload failed")
-    except Exception as e:
-        logger.warning(f"[PRODUCT_FEEDBACK] Async S3 upload error: {e}")
-
-    # 3. Audio Transcription
+    # 4. Audio Transcription (POST multipart/form-data to text-analysis service)
     transcript = ""
+    transcript_turns = []
     try:
         trans_resp = http_requests.post(
-            TRANSCRIPTION_API,
-            json={"fileName": final_file_id, "format": "wav"},
+            SPEECH_TRANSCRIPTION_API_URL,
+            files={"audio": (f"{final_file_id}.webm", webm_bytes, "audio/webm")},
+            data={
+                "mode": "verbatim",
+                "diarization": "true",
+            },
             timeout=120,
         )
-        if trans_resp.status_code == 200 and trans_resp.json().get("success"):
-            transcript = trans_resp.json().get("data", {}).get("transcript", "")
+        if trans_resp.status_code in (200, 201):
+            trans_json = trans_resp.json()
+            transcript = trans_json.get("transcript", "")
+            transcript_turns = trans_json.get("turns", [])
+        else:
+            logger.warning(
+                f"[PRODUCT_FEEDBACK] Async Transcription failed {trans_resp.status_code}: {trans_resp.text[:200]}"
+            )
     except Exception as e:
         logger.warning(f"[PRODUCT_FEEDBACK] Async Transcription error: {e}")
 
-    # 4. Gemini Sentiment Analysis
+    # 5. Gemini Sentiment Analysis
     transcript_analysis = {}
     if transcript:
-        gemini_api_key = os.getenv("DOWELL_GEMINI_KEY") or os.getenv("GEMINI_KEY_2") or os.getenv("GEMINI_KEY_1")
-        transcript_analysis = analyze_sentiment(gemini_api_key, transcript)
+        try:
+            gemini_api_key = os.getenv("DOWELL_GEMINI_KEY") or os.getenv("GEMINI_KEY_2") or os.getenv("GEMINI_KEY_1")
+            transcript_analysis = analyze_sentiment(gemini_api_key, transcript)
+        except Exception as e:
+            logger.error(f"[PRODUCT_FEEDBACK] Gemini sentiment analysis error: {e}")
+            transcript_analysis = {
+                "label": "NEUTRAL",
+                "confidence_score": 0.5,
+                "error": str(e),
+            }
 
-    # 5. Metric Fusion
+    # 6. Metric Fusion
     fused_metrics = calculate_fused_metrics(
         text_sentiment=transcript_analysis.get("label", "NEUTRAL"),
         text_score=transcript_analysis.get("confidence_score", 0.0),
@@ -365,12 +400,13 @@ def _process_audio_pipeline_async(
         audio_score=emotion_data.get("audio_score", 0.0) if emotion_data else 0.0,
     )
 
-    # 6. Update Datacube record with analysis results
+    # 7. Update Datacube record with analysis results
     if doc_id:
         _update_datacube_transcription(
             id_param=id_param,
             doc_id=doc_id,
             transcript=transcript,
+            transcript_turns=transcript_turns,
             transcript_analysis=transcript_analysis,
             client_name=client_name,
             fused_metrics=fused_metrics,
@@ -378,7 +414,7 @@ def _process_audio_pipeline_async(
             raw_emotion_distribution=raw_emotions,
         )
 
-        # 7. Post Metadata Record to Text Analysis service
+        # 8. Post Metadata Record to Text Analysis service
         urgency_status = fused_metrics.get("urgency_status", "Low")
         _call_feedback_metadata_api(
             qr_id=id_param,
@@ -431,42 +467,28 @@ async def submit_product_feedback(
             except ValueError:
                 logger.warning("[PRODUCT_FEEDBACK] Invalid location received")
 
-        # 1. Store Audio Binary directly to DataCube GridFS
-        gridfs_file_id = _upload_file_to_gridfs(wav_bytes, final_file_id)
-
-        # 2. Save Initial Record into DataCube (Immediate)
-        doc_id = _save_to_datacube(
+        # Queue ALL database insertions, GridFS uploads, and analytics as background tasks
+        background_tasks.add_task(
+            _process_audio_pipeline_async,
             id_param=id_param,
+            client_name=client_name,
             batch_id=batch_id,
             product_name=product_name,
             description=description,
             room=room,
             rating=rating,
-            client_name=client_name,
-            location=user_location,
-            file_id=final_file_id,
-            gridfs_file_id=gridfs_file_id,
-        )
-
-        # 3. Queue Background Processing (Audio Analysis, S3 Upload, Transcription, Gemini Sentiment, Metadata API)
-        background_tasks.add_task(
-            _process_audio_pipeline_async,
-            doc_id=doc_id,
-            id_param=id_param,
-            client_name=client_name,
-            room=room,
+            user_location=user_location,
             final_file_id=final_file_id,
+            webm_bytes=webm_bytes,
             wav_bytes=wav_bytes,
         )
 
-        # 4. Immediate response to user
+        # Immediate response to user (< 0.2s)
         return JSONResponse(
             {
                 "success": True,
                 "message": "Product feedback received successfully.",
                 "file_id": final_file_id,
-                "gridfs_file_id": gridfs_file_id,
-                "doc_id": doc_id,
                 "rating": rating,
             }
         )
