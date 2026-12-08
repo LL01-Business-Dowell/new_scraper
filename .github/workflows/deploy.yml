@@ -56,9 +56,12 @@ jobs:
         run: |
           ssh $DEPLOY_USER@$DEPLOY_HOST "cat > /home/SamantaScraper/.env" << EOF
           CRUD_API_KEY=${{ secrets.CRUD_API_KEY }}
+          CRUD_BASE_URL=${{ secrets.CRUD_BASE_URL }}
           PURETRACE_API_KEY=${{ secrets.PURETRACE_API_KEY }}
           FEEDBACK_CRUD_API_KEY=${{ secrets.FEEDBACK_CRUD_API_KEY }}
           FEEDBACK_QR_API_KEY=${{ secrets.FEEDBACK_QR_API_KEY }}
+          FEEDBACK_METADATA_DB=${{ secrets.FEEDBACK_METADATA_DB }}
+          FEEDBACK_METADATA_COLL=${{ secrets.FEEDBACK_METADATA_COLL }}
           DATABASE_ID=${{ secrets.DATABASE_ID }}
           SESSION_DATABASE_ID=${{ secrets.SESSION_DATABASE_ID }}
           SAMANTA_DATABASE_ID=${{ secrets.SAMANTA_DATABASE_ID }}
@@ -106,12 +109,12 @@ jobs:
               docker compose build --progress=plain backend
             fi
 
-            if echo "$CHANGED_FILES" | grep -qE "^(audio-analysis/|ALL)"; then
+            if echo "$CHANGED_FILES" | grep -qE "^(audio_analysis/|audio-analysis/|ALL)"; then
               echo "=== Building Audio Analysis (changes detected) ==="
               docker compose build --progress=plain audio-analysis
             fi
 
-            if echo "$CHANGED_FILES" | grep -qE "^(frontend/|inscriber/|text-analysis/|nginx/|ALL)"; then
+            if echo "$CHANGED_FILES" | grep -qE "^(frontend/|inscriber/|inscribing_proj/|text_analysis/|text-analysis/|nginx/|ALL)"; then
               echo "=== Building Remaining Changed Services ==="
               docker compose build --progress=plain inscriber text-analysis frontend nginx
             fi
