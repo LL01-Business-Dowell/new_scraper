@@ -1,6 +1,7 @@
 import os
 import json
 import uuid
+import time
 import datetime
 import logging
 import tempfile
@@ -13,6 +14,13 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request, B
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+logger.setLevel(logging.INFO)
+
 router = APIRouter()
 
 CRUD_BASE_URL = os.getenv("CRUD_BASE_URL", "https://datacube.uxlivinglab.online/api/v2")
@@ -77,6 +85,9 @@ def _convert_webm_to_wav(webm_bytes: bytes) -> tuple[bytes, str]:
         with open(out_path, "rb") as f:
             wav_bytes = f.read()
 
+        logger.info(
+            f"[FEEDBACK] Converted webm ({len(webm_bytes)} bytes) -> wav ({len(wav_bytes)} bytes) for file_id={file_id}"
+        )
         return wav_bytes, file_id
 
     finally:
@@ -181,7 +192,11 @@ def _save_to_datacube(
         res_data = resp.json() if resp.status_code in (200, 201) else {}
         if resp.status_code in (200, 201) and res_data.get("success", True):
             inserted_ids = res_data.get("inserted_ids", [])
-            return inserted_ids[0] if inserted_ids else ""
+            doc_id = inserted_ids[0] if inserted_ids else ""
+            logger.info(
+                f"[FEEDBACK] Saved initial Datacube doc_id={doc_id} in collection={collection_name}"
+            )
+            return doc_id
         else:
             logger.warning(f"[FEEDBACK] Datacube save failed {resp.status_code}: {resp.text[:200]}")
             return ""
@@ -244,26 +259,44 @@ def _update_datacube_transcription(
             timeout=10
         )
 
-        return bool(resp.status_code in (200, 201) and resp.json().get("success"))
+        success = bool(resp.status_code in (200, 201) and resp.json().get("success"))
+        if success:
+            logger.info(
+                f"[FEEDBACK] Datacube updated for doc_id={doc_id} | transcript_len={len(transcript)} | turns={len(transcript_turns or [])}"
+            )
+        else:
+            logger.warning(
+                f"[FEEDBACK] Datacube update failed {resp.status_code} for doc_id={doc_id}: {resp.text[:200]}"
+            )
+        return success
 
     except Exception as e:
         logger.error(f"[FEEDBACK] Datacube update error: {e}")
         return False
 
 
+def _normalize_urgency_status(raw_urgency: str) -> str:
+    """Normalizes urgency_status to match MetaDataSerializer choices: ['high', 'medium', 'low']."""
+    val = str(raw_urgency or "").strip().lower()
+    if val in {"high", "medium", "low"}:
+        return val
+    return "low"
+
+
 def _call_feedback_metadata_api(
     qr_id: str,
     client: str,
     feedback_id: str,
-    room: str,
+    room_number: str,
     urgency_status: str,
 ):
+    normalized_urgency = _normalize_urgency_status(urgency_status)
     payload = {
-        "qrId": qr_id,
-        "client": client,
-        "feedback_id": feedback_id,
-        "room": room,
-        "urgency_status": urgency_status,
+        "qrId": (qr_id or "0000").strip(),
+        "client": (client or "unknown").strip(),
+        "feedback_id": str(feedback_id).strip(),
+        "room_number": (room_number or "N/A").strip(),
+        "urgency_status": normalized_urgency,
         "is_resolved": False,
     }
 
@@ -275,9 +308,13 @@ def _call_feedback_metadata_api(
             timeout=15,
         )
         if resp.status_code in (200, 201):
-            logger.info(f"[FEEDBACK] Feedback metadata recorded successfully for feedback_id: {feedback_id}")
+            logger.info(
+                f"[FEEDBACK] Feedback metadata recorded successfully for feedback_id={feedback_id} | urgency={normalized_urgency}"
+            )
         else:
-            logger.warning(f"[FEEDBACK] Metadata API failed {resp.status_code}: {resp.text[:200]}")
+            logger.warning(
+                f"[FEEDBACK] Metadata API failed {resp.status_code} | payload={payload} | response={resp.text[:300]}"
+            )
     except Exception as e:
         logger.error(f"[FEEDBACK] Metadata API error: {e}")
 
@@ -296,12 +333,17 @@ def _process_audio_pipeline_async(
     Background worker that runs GridFS upload, initial Datacube save, emotion analysis,
     transcription via text-analysis service, sentiment analysis, updates Datacube, and hits metadata API.
     """
-    logger.info(f"[FEEDBACK] Async background task started for file_id: {final_file_id}")
+    pipeline_start = time.monotonic()
+    logger.info(
+        f"[FEEDBACK] [START] Async pipeline started | file_id={final_file_id} | qr_id={id_param} | client={client_name} | room={room_number}"
+    )
 
     # 1. GridFS Upload (Background)
+    logger.info(f"[FEEDBACK] [STEP 1/8] Uploading WAV ({len(wav_bytes)} bytes) to GridFS...")
     gridfs_file_id = _upload_file_to_gridfs(wav_bytes, final_file_id)
 
     # 2. Initial Datacube Document Save (Background)
+    logger.info(f"[FEEDBACK] [STEP 2/8] Saving initial document to Datacube...")
     doc_id = _save_to_datacube(
         id_param=id_param,
         room_number=room_number,
@@ -315,57 +357,95 @@ def _process_audio_pipeline_async(
     # 3. Audio Emotion Analysis
     emotion_data = None
     raw_emotions = None
+    logger.info(f"[FEEDBACK] [STEP 3/8] Calling audio emotion API: {AUDIO_ANALYSIS_API_URL}")
     try:
+        t0 = time.monotonic()
         feedback_resp = http_requests.post(
             AUDIO_ANALYSIS_API_URL,
             files={"audio_file": (f"{final_file_id}.wav", wav_bytes, "audio/wav")},
             timeout=120,
         )
+        elapsed = time.monotonic() - t0
         if feedback_resp.status_code == 200:
             res_json = feedback_resp.json()
             if res_json.get("status") == "success":
                 emotion_data = res_json.get("dashboard_metrics")
                 raw_emotions = res_json.get("raw_emotion_distribution")
+                logger.info(
+                    f"[FEEDBACK] [STEP 3/8] Audio emotion OK ({elapsed:.2f}s) | dominant={emotion_data.get('dominant_emotion') if emotion_data else None}"
+                )
+            else:
+                logger.warning(f"[FEEDBACK] [STEP 3/8] Audio emotion non-success payload ({elapsed:.2f}s): {res_json}")
+        else:
+            logger.warning(
+                f"[FEEDBACK] [STEP 3/8] Audio emotion HTTP {feedback_resp.status_code} ({elapsed:.2f}s): {feedback_resp.text[:200]}"
+            )
     except Exception as e:
-        logger.warning(f"[FEEDBACK] Async Audio analysis error: {e}")
+        logger.warning(f"[FEEDBACK] [STEP 3/8] Async Audio analysis error: {e}")
 
-    # 4. Audio Transcription (POST multipart/form-data to text-analysis service)
+    # 4. Audio Transcription (Send clean 16kHz mono WAV to text-analysis service)
     transcript = ""
     transcript_turns = []
+    logger.info(
+        f"[FEEDBACK] [STEP 4/8] Calling transcription API: {SPEECH_TRANSCRIPTION_API_URL} | file={final_file_id}.wav ({len(wav_bytes)} bytes) | mode=verbatim | diarization=true"
+    )
     try:
+        t0 = time.monotonic()
         trans_resp = http_requests.post(
             SPEECH_TRANSCRIPTION_API_URL,
-            files={"audio": (f"{final_file_id}.webm", webm_bytes, "audio/webm")},
+            files={"audio": (f"{final_file_id}.wav", wav_bytes, "audio/wav")},
             data={
                 "mode": "verbatim",
                 "diarization": "true",
             },
             timeout=120,
         )
+        elapsed = time.monotonic() - t0
+        logger.info(
+            f"[FEEDBACK] [STEP 4/8] Transcription API responded HTTP {trans_resp.status_code} in {elapsed:.2f}s"
+        )
         if trans_resp.status_code in (200, 201):
             trans_json = trans_resp.json()
-            transcript = trans_json.get("transcript", "")
-            transcript_turns = trans_json.get("turns", [])
+            trans_data = trans_json.get("data") if isinstance(trans_json.get("data"), dict) else trans_json
+
+            transcript = (trans_data.get("transcript") or "").strip()
+            transcript_turns = trans_data.get("turns") or []
+            lang_codes = trans_data.get("language_codes") or []
+            mode_used = trans_data.get("mode") or ""
+            preview = (transcript[:120] + "...") if len(transcript) > 120 else transcript
+            logger.info(
+                f"[FEEDBACK] [STEP 4/8] Transcription SUCCESS | mode={mode_used} | languages={lang_codes} | turns={len(transcript_turns)} | chars={len(transcript)} | preview='{preview}'"
+            )
+            if not transcript:
+                logger.warning(
+                    f"[FEEDBACK] [STEP 4/8] Transcription returned 200 OK but 'transcript' is empty! Full response: {trans_json}"
+                )
         else:
-            logger.warning(
-                f"[FEEDBACK] Async Transcription failed {trans_resp.status_code}: {trans_resp.text[:200]}"
+            logger.error(
+                f"[FEEDBACK] [STEP 4/8] Transcription FAILED HTTP {trans_resp.status_code}: {trans_resp.text[:500]}"
             )
     except Exception as e:
-        logger.warning(f"[FEEDBACK] Async Transcription error: {e}")
+        logger.exception(f"[FEEDBACK] [STEP 4/8] Async Transcription exception: {e}")
 
     # 5. Gemini Sentiment Analysis (Wrapped safely with error handling)
     transcript_analysis = {}
     if transcript:
+        logger.info(f"[FEEDBACK] [STEP 5/8] Running sentiment analysis on transcript ({len(transcript)} chars)...")
         try:
             gemini_api_key = os.getenv("DOWELL_GEMINI_KEY") or os.getenv("GEMINI_KEY_3") or os.getenv("GEMINI_KEY_1")
             transcript_analysis = analyze_sentiment(gemini_api_key, transcript)
+            logger.info(
+                f"[FEEDBACK] [STEP 5/8] Sentiment OK | label={transcript_analysis.get('label')} | score={transcript_analysis.get('confidence_score')}"
+            )
         except Exception as e:
-            logger.error(f"[FEEDBACK] Gemini sentiment analysis error: {e}")
+            logger.error(f"[FEEDBACK] [STEP 5/8] Gemini sentiment analysis error: {e}")
             transcript_analysis = {
                 "label": "NEUTRAL",
                 "confidence_score": 0.5,
                 "error": str(e)
             }
+    else:
+        logger.warning("[FEEDBACK] [STEP 5/8] Skipping sentiment analysis because transcript is empty")
 
     # 6. Metric Fusion
     fused_metrics = hotel_fused_metrics(
@@ -376,9 +456,15 @@ def _process_audio_pipeline_async(
         ),
         audio_score=emotion_data.get("audio_score", 0.0) if emotion_data else 0.0,
     )
+    urgency_status = _normalize_urgency_status(fused_metrics.get("urgency_status"))
+    fused_metrics["urgency_status"] = urgency_status
+    logger.info(
+        f"[FEEDBACK] [STEP 6/8] Metric fusion complete | urgency={urgency_status}"
+    )
 
     # 7. Update Datacube record with analysis results
     if doc_id:
+        logger.info(f"[FEEDBACK] [STEP 7/8] Updating Datacube doc_id={doc_id} with transcript & metrics...")
         _update_datacube_transcription(
             id_param=id_param,
             doc_id=doc_id,
@@ -392,16 +478,23 @@ def _process_audio_pipeline_async(
         )
 
         # 8. Post Metadata Record to Text Analysis service
-        urgency_status = fused_metrics.get("urgency_status", "Low")
+        logger.info(
+            f"[FEEDBACK] [STEP 8/8] Posting metadata to {TEXT_ANALYSIS_METADATA_API_URL} with urgency_status={urgency_status}..."
+        )
         _call_feedback_metadata_api(
             qr_id=id_param,
             client=client_name,
             feedback_id=doc_id,
-            room=room_number,
+            room_number=room_number,
             urgency_status=urgency_status,
         )
 
-        logger.info(f"[FEEDBACK] Async processing complete for doc_id: {doc_id}")
+        total_elapsed = time.monotonic() - pipeline_start
+        logger.info(
+            f"[FEEDBACK] [DONE] Async processing complete for doc_id={doc_id} in {total_elapsed:.2f}s"
+        )
+    else:
+        logger.error("[FEEDBACK] [ABORT] Skipping Datacube update & metadata post because initial doc_id is empty")
 
 
 @router.post("/submit")
@@ -423,6 +516,9 @@ async def submit_feedback(
             client_name = request.query_params.get("client", "") or request.query_params.get("client_name", "")
 
         webm_bytes = await audio.read()
+        logger.info(
+            f"[FEEDBACK] /submit received | filename={audio.filename} | content_type={audio.content_type} | size={len(webm_bytes)} bytes | qr_id={id_param} | room={room_number}"
+        )
         if not webm_bytes:
             raise HTTPException(status_code=400, detail="No audio data received")
 
@@ -452,6 +548,8 @@ async def submit_feedback(
             wav_bytes=wav_bytes,
         )
 
+        logger.info(f"[FEEDBACK] Queued background task for file_id={final_file_id}")
+
         # Return response instantly (< 0.2s)
         return JSONResponse({
             "success": True,
@@ -462,5 +560,5 @@ async def submit_feedback(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"[FEEDBACK] Submit endpoint error: {e}")
+        logger.exception(f"[FEEDBACK] Submit endpoint error: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -18,7 +18,7 @@ Key rotation
 
 Model rotation
 --------------
-- Models are tried in order: gemini-2.5-flash -> gemini-2.5-flash-lite ->
+- Models are tried in order: gemini-3.5-flash-lite -> gemini-3.5-flash-lite ->
   gemini-1.5-flash.
 - On HTTP 503 (model overloaded) or all keys exhausted for the current
   model: the rotator marks the model as blocked, moves to the next model,
@@ -48,8 +48,8 @@ logger = logging.getLogger(__name__)
 
 # Free-tier models tried in this exact order.
 MODEL_PRIORITY_ORDER = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash-lite",
     "gemini-1.5-flash",
 ]
 

@@ -40,6 +40,9 @@ Thumbs.db
 
 # Project-specific ignored datasets, credentials, and generated reports
 backend/all_hotels_reviews.json
+backend/all_hotels_reviews copy.json
+backend/all_hotels_reviews-1
+backend/dubai_hotels_review
 backend/app/gemini-runner.json
 backend/app/generate_all_hotel_reports.py
 backend/app/hotel_reports/

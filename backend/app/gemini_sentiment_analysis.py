@@ -34,7 +34,7 @@ def analyze_sentiment(API_KEY: str, transcript: str) -> dict:
     prompt = f'Analyze the sentiment of this text: "{transcript}"'
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
