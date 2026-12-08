@@ -9,6 +9,8 @@ from typing import Optional
 # Configure logger
 logger = logging.getLogger("scan_routes")
 logger.setLevel(logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 router = APIRouter(prefix="/scans", tags=["Scans"])
 
@@ -16,7 +18,8 @@ router = APIRouter(prefix="/scans", tags=["Scans"])
 DATACUBE_URL = "https://datacube.uxlivinglab.online/api/v2/crud/"
 CRUD_API_KEY = os.getenv("CRUD_API_KEY")
 MASTER_DATABASE_ID = "69985c0844ca8a1af7fd639e"
-COLLECTION_NAME = "medsign_qr_scan"  
+COLLECTION_NAME = "medsign_qr_scan"
+
 
 @router.get("/last24hours")
 async def get_recent_scans(
@@ -24,7 +27,6 @@ async def get_recent_scans(
     hours: Optional[int] = Query(None),
     time: Optional[str] = Query(None)
 ):
-    print(">>> REQUEST HIT FASTAPI BACKEND! <<<", flush=True)
     # Determine the time window in hours based on `hours` or `time` parameter
     selected_hours = 24  # Default to 24 hours
 
@@ -44,7 +46,7 @@ async def get_recent_scans(
             except ValueError:
                 selected_hours = 24
 
-    logger.info(f"=== [START] Processing scan request | type filter: {type} | window: {selected_hours} hours ===")
+    logger.debug(f"=== [START] Processing scan request | type filter: {type} | window: {selected_hours} hours ===")
 
     if not CRUD_API_KEY:
         logger.error("Missing required server configuration: CRUD_API_KEY is not set")
@@ -67,39 +69,26 @@ async def get_recent_scans(
         "page_size": 500
     }
 
-    # Log outbound request payload details
-    # logger.info(f"Outbound Request URL: {DATACUBE_URL}")
-    # logger.info(f"Outbound Query Params: {json.dumps(params, indent=2)}")
-    # logger.info(f"Outbound Headers: {{'Authorization': 'Api-Key [REDACTED]'}}")
-
     docs = []
     try:
         # Configured explicit 30.0s timeout to account for DataCube response latency
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
             res = await client.get(DATACUBE_URL, params=params, headers=headers)
-            
-            logger.info(f"DataCube Response Status Code: {res.status_code}")
-            
+
+            logger.debug(f"DataCube Response Status Code: {res.status_code}")
+
             if res.status_code != 200:
                 logger.error(f"DataCube request failed with status code {res.status_code}. Response body: {res.text}")
                 raise HTTPException(status_code=res.status_code, detail="Failed to fetch data from DataCube")
 
             json_data = res.json()
-            
-            # Log DataCube response structure and raw item count
+
             if isinstance(json_data, dict):
                 docs = json_data.get("data", [])
-                # logger.info(f"DataCube Response JSON (dict keys): {list(json_data.keys())}")
-                # logger.info(f"DataCube returned {len(docs)} documents in 'data' field.")
             elif isinstance(json_data, list):
                 docs = json_data
-                # logger.info(f"DataCube returned {len(docs)} documents as a direct list.")
             else:
                 logger.warning(f"Unexpected DataCube response structure: {type(json_data)}")
-
-            # Log sample raw document if available
-            # if docs:
-            #     logger.info(f"Sample raw document from DataCube: {json.dumps(docs[0], indent=2)}")
 
     except httpx.ReadTimeout:
         logger.error("DataCube request timed out after 30 seconds.")
@@ -142,7 +131,7 @@ async def get_recent_scans(
                 continue
 
             scan_time = datetime.fromisoformat(scanned_at_str.replace("Z", "+00:00"))
-            
+
             if scan_time >= time_cutoff:
                 recent_scans.append({
                     "qr_id": doc.get("qr_id", "N/A"),
@@ -158,7 +147,7 @@ async def get_recent_scans(
             filtered_out_coords += 1
             continue
 
-    logger.info(
+    logger.debug(
         f"=== [END] Filtering summary: Total fetched={len(docs)} | Valid scans={len(recent_scans)} | "
         f"Filtered by type={filtered_out_type} | Filtered by coords={filtered_out_coords} | Filtered by time={filtered_out_time} ==="
     )
