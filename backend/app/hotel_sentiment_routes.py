@@ -919,10 +919,14 @@ def _hotel_sentiment_worker(task_id: str, places: List[dict], days_back: int):
 
     combined_report = _build_combined_sentiment_report(results)
     map_png = _build_map_png(results)
+    city = hotel_sentiment_tasks[task_id].get("city", "")
+    summary, swot = _build_local_summary_and_swot(results, city)
 
     hotel_sentiment_tasks[task_id].update(
         {
             "map_png": map_png,
+            "gemini_summary": summary,
+            "gemini_swot": swot,
             "status": "completed",
             "progress": 100,
             "status_message": f"Sentiment analysis completed successfully ({mode} mode).",
@@ -931,6 +935,124 @@ def _hotel_sentiment_worker(task_id: str, places: List[dict], days_back: int):
             "errors": errors,
         }
     )
+
+
+def _build_local_summary_and_swot(results: List[dict], city: str) -> tuple:
+    """Builds the executive summary and SWOT for the subject hotel from its sentiment results."""
+    if not results:
+        return "", {}
+
+    subject = next((r for r in results if r.get("is_user_establishment")), results[0])
+    name = subject.get("name", "The property")
+    city = city or "the area"
+    sent = subject.get("sentiment") or {}
+
+    pos = sent.get("positive_count", 0)
+    neu = sent.get("neutral_count", 0)
+    neg = sent.get("negative_count", 0)
+    total = pos + neu + neg
+    if not total:
+        return "", {}
+
+    pos_pct = pos / total * 100
+    neu_pct = neu / total * 100
+    neg_pct = neg / total * 100
+    score = sent.get("overall_score", 0.0)
+    rating = subject.get("rating")
+    review_count = subject.get("scraped_review_count", 0)
+    themes = sorted((sent.get("keyword_themes") or {}).items(), key=lambda kv: -kv[1])
+    theme_names = [t for t, _ in themes]
+    pos_quotes = [p.get("text", "") for p in sent.get("top_positive_phrases", []) if p.get("text")]
+    neg_quotes = [p.get("text", "") for p in sent.get("top_negative_phrases", []) if p.get("text")]
+
+    ranked = sorted(results, key=lambda r: (r.get("sentiment") or {}).get("overall_score", 0.0), reverse=True)
+    rank = next(i for i, r in enumerate(ranked, 1) if r is subject)
+    market_scores = [(r.get("sentiment") or {}).get("overall_score", 0.0) for r in results if r is not subject]
+    market_avg = sum(market_scores) / len(market_scores) if market_scores else None
+    leader = ranked[0] if ranked[0] is not subject else (ranked[1] if len(ranked) > 1 else None)
+
+    tone = (
+        "predominantly positive" if pos_pct >= 65
+        else "mixed-to-positive" if pos_pct >= 45
+        else "mixed-to-challenging"
+    )
+    rating_str = f"a {rating}/5 rating" if rating else "no published rating"
+
+    parts = [
+        f"Based on {review_count} guest reviews, {name} in {city} has {rating_str} and a {tone} "
+        f"guest perception profile ({pos_pct:.1f}% positive, {neu_pct:.1f}% neutral, {neg_pct:.1f}% negative; "
+        f"overall score {score:+.3f})."
+    ]
+    if len(results) > 1:
+        cmp = ""
+        if market_avg is not None:
+            cmp = " above" if score > market_avg else " below"
+            cmp = f",{cmp} the competitor average of {market_avg:+.3f}"
+        parts.append(f"It ranks #{rank} of {len(results)} properties analysed{cmp}.")
+    if theme_names:
+        parts.append(f"Guest commentary centres most on {', '.join(theme_names[:3]).lower()}.")
+    if pos_quotes:
+        parts.append(f'Positive feedback highlights moments such as "{pos_quotes[0][:110]}".')
+    if neg_quotes:
+        parts.append(f'Areas needing management focus surface in comments like "{neg_quotes[0][:110]}".')
+    parts.append(
+        f"Consistent execution on core service touchpoints and quick resolution of recurring friction points "
+        f"will help {name} strengthen guest retention and its competitive position in {city}."
+    )
+    summary = " ".join(parts)
+
+    strengths = []
+    if pos_pct >= 50:
+        strengths.append(f"Strong positive sentiment share ({pos_pct:.1f}%) across analysed guest feedback.")
+    if rating and float(rating) >= 4.0:
+        strengths.append(f"Healthy guest rating ({rating}/5) supporting discoverability and booking confidence.")
+    if market_avg is not None and score > market_avg:
+        strengths.append(f"Sentiment score ({score:+.3f}) outperforms the local competitor average ({market_avg:+.3f}).")
+    if pos_quotes:
+        strengths.append(f'Guests praise specific experiences: "{pos_quotes[0][:100]}".')
+    if "Service & Staff" in theme_names[:3] and pos_pct >= 50:
+        strengths.append("Staff and service interactions are a prominent part of guest feedback.")
+    if len(strengths) < 3:
+        strengths.append(f"Active review volume ({review_count} reviews) gives clear visibility into guest expectations.")
+
+    weaknesses = []
+    if neg_pct > 0:
+        weaknesses.append(f"Negative sentiment accounts for {neg_pct:.1f}% of analysed feedback, indicating recurring pain points.")
+    if neg_quotes:
+        weaknesses.append(f'Critical feedback flags friction: "{neg_quotes[0][:100]}".')
+    if market_avg is not None and score < market_avg:
+        weaknesses.append(f"Sentiment score ({score:+.3f}) trails the local competitor average ({market_avg:+.3f}).")
+    if neu_pct >= 20:
+        weaknesses.append(f"Elevated neutral sentiment ({neu_pct:.1f}%) suggests some stays feel average rather than memorable.")
+    if len(weaknesses) < 3:
+        weaknesses.append("Limited review detail leaves room for tighter standardisation across guest touchpoints.")
+
+    opportunities = [
+        "Convert neutral and lukewarm stays into advocates through proactive follow-ups and fast service recovery.",
+        "Audit negative reviews monthly and turn recurring complaints into standard operating checklists.",
+        "Encourage satisfied guests to leave detailed reviews to reinforce positive social proof.",
+    ]
+    if "Dining & Breakfast" in theme_names:
+        opportunities.insert(1, "Promote well-received dining and breakfast offerings in listings and on property.")
+    else:
+        opportunities.insert(1, "Introduce or spotlight value-add amenities (breakfast bundles, flexible check-in) to lift satisfaction.")
+
+    threats = []
+    if leader is not None:
+        lead_score = (leader.get("sentiment") or {}).get("overall_score", 0.0)
+        if lead_score > score:
+            threats.append(f"{leader.get('name')} leads local sentiment ({lead_score:+.3f}) and may capture review-led bookings.")
+    threats.append(f"Competing properties in {city} with more consistent sentiment can draw price-sensitive guests.")
+    threats.append("Unresolved service or facility complaints can amplify negative ratings on public review platforms.")
+    threats.append("Shifting seasonal demand and rising operating costs pressure margins if service recovery lags.")
+
+    swot = {
+        "strengths": strengths[:4],
+        "weaknesses": weaknesses[:4],
+        "opportunities": opportunities[:4],
+        "threats": threats[:4],
+    }
+    return summary, swot
 
 
 def _build_combined_sentiment_report(results: List[dict]) -> dict:
